@@ -1,142 +1,337 @@
-// A Telegram bot you can deploy in one click and then make your own.
-//
-// Two ways to receive updates:
-//   polling (default): the bot asks Telegram for updates. Works everywhere,
-//     needs no web address, fine for almost every bot.
-//   webhook: Telegram pushes updates to https://<your app>/telegram. Set
-//     TELEGRAM_MODE=webhook and WEBHOOK_URL to the app's public address.
-//
-// Handlers live in src/commands.js. This file only wires things up.
+import { InlineKeyboard, Keyboard } from "grammy";
+import { readFileSync, writeFileSync, existsSync } from "node:fs";
 
-import http from "node:http"
-import { Bot, webhookCallback } from "grammy"
-import { registerCommands } from "./src/commands.js"
+const ADMIN_ID = 279059910;
+const DB_FILE = "./market-data.json";
 
-const token = process.env.TELEGRAM_BOT_TOKEN
-if (!token) {
-  console.error("TELEGRAM_BOT_TOKEN is missing. Open Telegram, talk to @BotFather, send /newbot, and set the token it gives you as an environment variable.")
-  process.exit(1)
-}
+const categories = {
+  chips: "چیپس و پفک",
+  snacks: "تنقلات",
+  drinks: "نوشیدنی",
+  dairy: "لبنیات",
+  sweets: "شکلات و شیرینی",
+  other: "سایر محصولات",
+};
 
-const mode = (process.env.TELEGRAM_MODE || "polling").trim().toLowerCase()
-const bot = new Bot(token)
-
-registerCommands(bot)
-
-bot.catch((err) => {
-  console.error("[bot] error while handling an update:", err.error ?? err)
-})
-
-function explain(err) {
-  const code = err?.error_code ?? err?.response?.error_code
-  if (code === 401) {
-    console.error("Telegram rejected the token (401 Unauthorized). Copy it again from @BotFather; a revoked token stops working at once.")
-  } else if (code === 404) {
-    console.error("Telegram answered 404: the token is not a bot token. It looks like 123456789:AAF... and comes from @BotFather.")
-  } else {
-    console.error("[bot] could not reach Telegram:", err?.message ?? err)
-  }
-}
-
-async function main() {
-  let me
+function loadDB() {
   try {
-    me = await bot.api.getMe()
-  } catch (err) {
-    explain(err)
-    process.exit(1)
-  }
-  console.log(`[bot] logged in as @${me.username} (${mode} mode)`)
-
-  if (mode === "webhook") {
-    const url = (process.env.WEBHOOK_URL || "").trim().replace(/\/$/, "")
-    if (!url.startsWith("https://")) {
-      console.error("WEBHOOK_URL is missing or not https. Set it to the app's public address, for example https://my-bot.fadehost.app")
-      process.exit(1)
+    if (existsSync(DB_FILE)) {
+      return JSON.parse(readFileSync(DB_FILE, "utf8"));
     }
-    const secret = (process.env.WEBHOOK_SECRET || "").trim() || undefined
-    const port = Number(process.env.PORT || 3000)
-    const handle = webhookCallback(bot, "http", { secretToken: secret })
-
-    http
-      .createServer((req, res) => {
-        if (req.method === "POST" && req.url === "/telegram") return handle(req, res)
-        if (req.method === "GET" && req.url === "/") {
-          res.writeHead(200, { "content-type": "text/plain" })
-          return res.end(`@${me.username} is running`)
-        }
-        res.writeHead(404)
-        res.end()
-      })
-      .listen(port, () => console.log(`[bot] webhook server listening on port ${port}`))
-
-    await bot.api.setWebhook(`${url}/telegram`, { secret_token: secret })
-    console.log(`[bot] webhook set to ${url}/telegram`)
-    return
+  } catch (e) {
+    console.error("Database read error:", e);
   }
-
-  // Polling: make sure no webhook is left over from an earlier webhook run.
-  await bot.api.deleteWebhook().catch(() => {})
-
-  // Telegram gives a bot's updates to one poller at a time. When the same
-  // token is already running somewhere else (your own computer, another
-  // host, a second copy of this app), Telegram answers 409 and this copy
-  // loses. It does not crash over that: it waits, asks again less and less
-  // often, and takes over by itself once the other copy has stopped.
-  let wait = 20
-  let waitingForOther = false
-  for (;;) {
-    const began = Date.now()
-    let settled
-    try {
-      await bot.start({
-        onStart: () => {
-          if (!waitingForOther) {
-            console.log("[bot] polling for updates")
-            return
-          }
-          // The library reports a start before the first poll is answered,
-          // so only a poll that survives a while means the other copy is gone.
-          settled = setTimeout(() => {
-            waitingForOther = false
-            wait = 20
-            console.log("[bot] the other copy has stopped, this one is receiving updates now")
-          }, 45_000)
-        },
-      })
-      return
-    } catch (err) {
-      clearTimeout(settled)
-      const code = err?.error_code ?? err?.response?.error_code
-      if (code === 401 || code === 404) {
-        explain(err)
-        process.exit(1)
-      }
-      // It had been running fine for a while: this is a new episode.
-      if (Date.now() - began > 120_000) {
-        wait = 20
-        waitingForOther = false
-      }
-      if (code === 409) {
-        if (!waitingForOther) {
-          console.error("[bot] another copy of this bot is running with the same token, and Telegram allows one at a time. Stop the other copy and this one takes over by itself. Nothing else needs to change here.")
-          waitingForOther = true
-        }
-      } else {
-        console.error("[bot] polling stopped:", err?.message ?? err)
-      }
-      console.error(`[bot] trying again in ${wait} seconds`)
-      await new Promise((resolve) => setTimeout(resolve, wait * 1000))
-      wait = Math.min(wait * 2, 300)
-    }
-  }
+  return { products: [], orders: [] };
 }
 
-for (const signal of ["SIGINT", "SIGTERM"]) {
-  process.once(signal, () => {
-    console.log(`[bot] ${signal}, stopping`)
-    bot.stop().finally(() => process.exit(0))
-  })
+const db = loadDB();
+
+function saveDB() {
+  writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
 }
 
-main()
+const carts = new Map();
+const states = new Map();
+
+const menu = new Keyboard()
+  .text("🛍 ورود به فروشگاه")
+  .row()
+  .text("🧺 سبد خرید")
+  .text("📦 پیگیری سفارش")
+  .row()
+  .text("📞 ارتباط با ۱۷ مارکت")
+  .resized();
+
+function isAdmin(ctx) {
+  return ctx.from?.id === ADMIN_ID;
+}
+
+function money(value) {
+  return Number(value).toLocaleString("fa-IR") + " تومان";
+}
+
+function cartFor(id) {
+  if (!carts.has(id)) carts.set(id, []);
+  return carts.get(id);
+}
+
+export function registerCommands(bot) {
+
+  bot.command("start", async (ctx) => {
+    await ctx.reply(
+      "🛒 به فروشگاه اینترنتی ۱۷ مارکت خوش آمدید!\n\nمحصولات مورد نظرتان را انتخاب کنید و سفارش خود را ثبت کنید.",
+      { reply_markup: menu }
+    );
+  });
+
+  bot.command("help", async (ctx) => {
+    await ctx.reply(
+      "راهنمای ربات ۱۷ مارکت:\n\n" +
+      "/start شروع\n" +
+      "/help راهنما\n" +
+      "/add افزودن محصول (مدیر)\n" +
+      "/products فهرست محصولات (مدیر)\n" +
+      "/orders سفارش‌ها (مدیر)\n"
+    );
+  });
+
+  bot.command("add", async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.reply("⛔ دسترسی ندارید.");
+
+    states.set(ctx.from.id, "add");
+    await ctx.reply(
+      "اطلاعات محصول را با این قالب ارسال کنید:\n\n" +
+      "دسته|نام محصول|قیمت|موجودی\n\n" +
+      "مثال:\n" +
+      "chips|چیپس ساده|50000|20\n\n" +
+      "دسته‌ها:\n" + Object.entries(categories).map(([k,v]) => `${k} = ${v}`).join("\n")
+    );
+  });
+
+  bot.command("products", async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.reply("⛔ دسترسی ندارید.");
+
+    if (!db.products.length) return ctx.reply("هنوز محصولی ثبت نشده است.");
+
+    const text = db.products.map(p =>
+      `${p.id}. ${p.name} | ${money(p.price)} | موجودی: ${p.stock}`
+    ).join("\n");
+
+    await ctx.reply("📋 محصولات ثبت‌شده:\n\n" + text);
+  });
+
+  bot.command("orders", async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.reply("⛔ دسترسی ندارید.");
+
+    if (!db.orders.length) return ctx.reply("هنوز سفارشی ثبت نشده است.");
+
+    for (const o of db.orders.slice(-15).reverse()) {
+      await ctx.reply(
+        `📦 سفارش شماره ${o.id}\n` +
+        `نام: ${o.name}\n` +
+        `تلفن: ${o.phone}\n` +
+        `مبلغ: ${money(o.total)}\n` +
+        `وضعیت: ${o.status}\n\n` +
+        o.items.map(i => `${i.name} × ${i.qty}`).join("\n")
+      );
+    }
+  });
+
+  bot.command("id", async (ctx) => {
+    await ctx.reply(`شناسه شما: ${ctx.from.id}`);
+  });
+
+  bot.callbackQuery(/^cat:(.+)$/, async (ctx) => {
+    const key = ctx.match[1];
+    await ctx.answerCallbackQuery();
+
+    const products = db.products.filter(p => p.category === key && p.stock > 0);
+
+    if (!products.length) {
+      return ctx.reply("در این دسته فعلاً محصول موجود نیست.");
+    }
+
+    const kb = new InlineKeyboard();
+
+    for (const p of products) {
+      kb.text(`${p.name} - ${money(p.price)}`, `product:${p.id}`).row();
+    }
+
+    await ctx.reply(`محصولات دسته ${categories[key]}:`, {
+      reply_markup: kb
+    });
+  });
+
+  bot.callbackQuery(/^product:(\d+)$/, async (ctx) => {
+    const id = Number(ctx.match[1]);
+    const p = db.products.find(x => x.id === id);
+
+    await ctx.answerCallbackQuery();
+
+    if (!p || p.stock < 1) {
+      return ctx.reply("این محصول در حال حاضر موجود نیست.");
+    }
+
+    const kb = new InlineKeyboard()
+      .text("➕ افزودن به سبد خرید", `buy:${p.id}`);
+
+    await ctx.reply(
+      `🛍 ${p.name}\n\nقیمت: ${money(p.price)}\nموجودی: ${p.stock}`,
+      { reply_markup: kb }
+    );
+  });
+
+  bot.callbackQuery(/^buy:(\d+)$/, async (ctx) => {
+    const id = Number(ctx.match[1]);
+    const p = db.products.find(x => x.id === id);
+
+    await ctx.answerCallbackQuery();
+
+    if (!p || p.stock < 1) {
+      return ctx.reply("محصول ناموجود است.");
+    }
+
+    const cart = cartFor(ctx.from.id);
+    const item = cart.find(x => x.id === id);
+
+    if (item) item.qty++;
+    else cart.push({ id, name: p.name, price: p.price, qty: 1 });
+
+    await ctx.reply("✅ محصول به سبد خرید اضافه شد.", {
+      reply_markup: menu
+    });
+  });
+
+  bot.on("message:contact", async (ctx) => {
+    const state = states.get(ctx.from.id);
+
+    if (state !== "checkout") return;
+
+    const cart = cartFor(ctx.from.id);
+    if (!cart.length) return ctx.reply("سبد خرید شما خالی است.");
+
+    const contact = ctx.message.contact;
+
+    if (contact.user_id && contact.user_id !== ctx.from.id) {
+      return ctx.reply("لطفاً شماره تماس خودتان را ارسال کنید.");
+    }
+
+    const total = cart.reduce((sum, i) => sum + i.price * i.qty, 0);
+    const order = {
+      id: Date.now(),
+      userId: ctx.from.id,
+      name: ctx.from.first_name || "مشتری",
+      phone: contact.phone_number,
+      items: [...cart],
+      total,
+      status: "در انتظار تأیید",
+    };
+
+    db.orders.push(order);
+
+    for (const item of cart) {
+      const p = db.products.find(x => x.id === item.id);
+      if (p) p.stock = Math.max(0, p.stock - item.qty);
+    }
+
+    saveDB();
+    carts.set(ctx.from.id, []);
+    states.delete(ctx.from.id);
+
+    await ctx.reply(
+      `✅ سفارش شما ثبت شد.\n\nشماره سفارش: ${order.id}\nمبلغ: ${money(total)}\n\nبرای هماهنگی با شما تماس می‌گیریم.`,
+      { reply_markup: menu }
+    );
+
+    await ctx.api.sendMessage(
+      ADMIN_ID,
+      `🔔 سفارش جدید ۱۷ مارکت\n\n` +
+      `شماره: ${order.id}\n` +
+      `نام: ${order.name}\n` +
+      `تلفن: ${order.phone}\n` +
+      `مبلغ: ${money(total)}\n\n` +
+      order.items.map(i => `${i.name} × ${i.qty}`).join("\n")
+    );
+  });
+
+  bot.on("message:text", async (ctx) => {
+    const text = ctx.message.text;
+    const userId = ctx.from.id;
+
+    if (states.get(userId) === "add" && isAdmin(ctx)) {
+      const parts = text.split("|").map(x => x.trim());
+
+      if (parts.length !== 4) {
+        return ctx.reply("قالب اطلاعات صحیح نیست. دوباره تلاش کنید.");
+      }
+
+      const [category, name, priceText, stockText] = parts;
+      const price = Number(priceText);
+      const stock = Number(stockText);
+
+      if (!categories[category] || !name || !Number.isFinite(price) ||
+          price <= 0 || !Number.isInteger(stock) || stock < 0) {
+        return ctx.reply("اطلاعات محصول معتبر نیست.");
+      }
+
+      db.products.push({
+        id: Date.now(),
+        category,
+        name,
+        price,
+        stock,
+      });
+
+      saveDB();
+      states.delete(userId);
+
+      return ctx.reply("✅ محصول با موفقیت ثبت شد.");
+    }
+
+    if (text === "🛍 ورود به فروشگاه") {
+      const kb = new InlineKeyboard();
+
+      for (const [key, title] of Object.entries(categories)) {
+        kb.text(title, `cat:${key}`).row();
+      }
+
+      return ctx.reply("یکی از دسته‌بندی‌های زیر را انتخاب کنید:", {
+        reply_markup: kb
+      });
+    }
+
+    if (text === "🧺 سبد خرید") {
+      const cart = cartFor(userId);
+
+      if (!cart.length) return ctx.reply("سبد خرید شما خالی است.");
+
+      const total = cart.reduce((sum, i) => sum + i.price * i.qty, 0);
+
+      return ctx.reply(
+        "🧺 سبد خرید شما:\n\n" +
+        cart.map(i => `${i.name} × ${i.qty} = ${money(i.price * i.qty)}`).join("\n") +
+        `\n\nمبلغ کل: ${money(total)}`,
+        {
+          reply_markup: new InlineKeyboard().text("✅ ثبت سفارش", "checkout")
+        }
+      );
+    }
+
+    if (text === "📦 پیگیری سفارش") {
+      const orders = db.orders.filter(o => o.userId === userId);
+
+      if (!orders.length) return ctx.reply("سفارشی برای شما ثبت نشده است.");
+
+      return ctx.reply(
+        orders.map(o =>
+          `شماره سفارش: ${o.id}\nوضعیت: ${o.status}\nمبلغ: ${money(o.total)}`
+        ).join("\n\n")
+      );
+    }
+
+    if (text === "📞 ارتباط با ۱۷ مارکت") {
+      return ctx.reply("برای ارتباط با ۱۷ مارکت از طریق اینستاگرام پیام دهید:\n@seventeen_maarket");
+    }
+  });
+
+  bot.callbackQuery("checkout", async (ctx) => {
+    await ctx.answerCallbackQuery();
+
+    if (!cartFor(ctx.from.id).length) {
+      return ctx.reply("سبد خرید شما خالی است.");
+    }
+
+    states.set(ctx.from.id, "checkout");
+
+    const kb = new Keyboard()
+      .requestContact("📱 ارسال شماره تماس")
+      .resized()
+      .oneTime();
+
+    await ctx.reply(
+      "برای ثبت سفارش، لطفاً شماره تماس خود را با دکمه زیر ارسال کنید.",
+      { reply_markup: kb }
+    );
+  });
+
+}
